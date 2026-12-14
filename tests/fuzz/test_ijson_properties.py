@@ -60,6 +60,6 @@ def test_arbitrary_bytes_are_read_or_refused_with_ijsonerror(data: bytes) -> Non
     _canonical_or_refused(_read(data))
 
 
-@given(st.text(max_size=200))
+@given(st.text(st.characters(), max_size=200))  # surrogates too, unlike st.text()
 def test_arbitrary_text_is_read_or_refused_with_ijsonerror(text: str) -> None:
     _canonical_or_refused(_read(text))

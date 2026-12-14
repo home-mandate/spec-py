@@ -10,16 +10,23 @@ back to the same canonical form, and the canonical form must read back to itself
 A third property compares the canonical form with one written by the standard library's
 JSON encoder after sorting the members by UTF-16 code units: two independent ways to the
 same bytes.
+
+The last property uses the same generator the other way round: a valid text with exactly
+one thing that I-JSON forbids put into it (a duplicate member name, NaN or Infinity, a
+surrogate or noncharacter in a string or a name, a number outside Decimal's range, nesting
+deeper than 32) must make the reader refuse it. Random input rarely gets that far, because
+almost every random text is not JSON at all.
 """
 
 import json
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
-from home_mandate_spec.ijson import MAX_DEPTH, MAX_SAFE_INTEGER, JSONValue, parse
+from home_mandate_spec.ijson import MAX_DEPTH, MAX_SAFE_INTEGER, IJSONError, JSONValue, parse
 from home_mandate_spec.jcs import canonicalize, digest
 
 # Values: what ijson.parse returns for an accepted mandate
@@ -122,7 +129,10 @@ def _string_text(draw: st.DrawFn, text: str) -> str:
     return "".join(out)
 
 
-_ZERO_TEXTS = ["0", "-0", "0.0", "-0.000", "0e0", "0E+7", "0e-3", "-0.0e400", "0e999999"]
+# 0e999999 is still within Decimal's range; the last one is not, and reaches the reader's
+# special case for zero.
+_ZERO_TEXTS = ["0", "-0", "0.0", "-0.000", "0e0", "0E+7", "0e-3", "-0.0e400", "0e999999",
+               "0e9999999999999999999"]  # fmt: skip
 
 
 @st.composite
@@ -143,9 +153,19 @@ def _integer_text(draw: st.DrawFn, number: int) -> str:
     return f"{sign}{mantissa}{mark}{exponent}"
 
 
+#: Where to put the forbidden thing: [how many nodes are left before it, the strategy that
+#: writes it from the depth of that node]. None writes the value as it is.
+type _Spot = list[Any] | None
+
+
 @st.composite
-def _json_text(draw: st.DrawFn, value: JSONValue) -> str:
+def _json_text(draw: st.DrawFn, value: JSONValue, depth: int = 0, spot: _Spot = None) -> str:
     ws = draw(_WHITE_SPACE)
+    if spot is not None:
+        spot[0] -= 1
+        if spot[0] == 0:
+            forbidden: str = draw(spot[1](depth))
+            return ws + forbidden
     if value is None:
         return ws + "null"
     if value is True:
@@ -157,15 +177,93 @@ def _json_text(draw: st.DrawFn, value: JSONValue) -> str:
     if isinstance(value, str):
         return ws + draw(_string_text(value))
     if isinstance(value, list):
-        items = [draw(_json_text(item)) + draw(_WHITE_SPACE) for item in value]
+        items = [draw(_json_text(item, depth + 1, spot)) + draw(_WHITE_SPACE) for item in value]
         return ws + "[" + ",".join(items) + draw(_WHITE_SPACE) + "]"
     names = draw(st.permutations(list(value)))
     members = [
-        draw(_string_text(name)) + draw(_WHITE_SPACE) + ":" + draw(_json_text(value[name]))
-        + draw(_WHITE_SPACE)
+        draw(_string_text(name)) + draw(_WHITE_SPACE) + ":"
+        + draw(_json_text(value[name], depth + 1, spot)) + draw(_WHITE_SPACE)
         for name in names
     ]  # fmt: skip
     return ws + "{" + ",".join(members) + draw(_WHITE_SPACE) + "}"
+
+
+def _count(value: JSONValue) -> int:
+    if isinstance(value, list):
+        return 1 + sum(_count(item) for item in value)
+    if isinstance(value, dict):
+        return 1 + sum(_count(item) for item in value.values())
+    return 1
+
+
+# Things I-JSON forbids, each written in place of one node of a valid text
+
+_NOT_A_NUMBER = st.sampled_from(["NaN", "-NaN", "Infinity", "-Infinity"])
+
+# Beyond the largest exponent Decimal can hold, unlike 1e400 or 0e999999, which it reads.
+_OUT_OF_RANGE = st.sampled_from(
+    ["1e99999999999999999999", "-7.5E+99999999999999999999", "1e-99999999999999999999"]
+)
+
+_FORBIDDEN_CODES = [0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xFDD0, 0xFDEF, 0xFFFE, 0xFFFF,
+                    0x1FFFE, 0x10FFFF]  # fmt: skip
+
+
+def _escaped(code: int, upper: bool) -> str:
+    if code < 0x10000:
+        units = [code]
+    else:
+        units = [0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF)]
+    return "".join(f"\\u{unit:04X}" if upper else f"\\u{unit:04x}" for unit in units)
+
+
+@st.composite
+def _forbidden_string(draw: st.DrawFn, depth: int) -> str:
+    # One surrogate or noncharacter, as an escape or (where UTF-8 can carry it) as itself,
+    # in a string value or in a member name.
+    code = draw(st.sampled_from(_FORBIDDEN_CODES))
+    surrogate = 0xD800 <= code <= 0xDFFF
+    way = draw(st.sampled_from(["u", "U"] if surrogate else ["u", "U", "plain"]))
+    bad = chr(code) if way == "plain" else _escaped(code, upper=way == "U")
+    before = draw(_string_text(draw(_STRING)))[1:-1]
+    after = draw(_string_text(draw(_STRING)))[1:-1]
+    string = '"' + before + bad + after + '"'
+    if draw(st.booleans()):
+        return string
+    return "{" + string + ":0}"
+
+
+@st.composite
+def _duplicate_name(draw: st.DrawFn, depth: int) -> str:
+    # The same name twice, each time written with its own escapes.
+    name = draw(_STRING)
+    first, second = draw(_string_text(name)), draw(_string_text(name))
+    others = draw(st.dictionaries(_STRING, _SCALAR, max_size=3))
+    members = [first + ":0", second + ":null"]
+    members += [draw(_string_text(other)) + ":" + draw(_json_text(item))
+                for other, item in others.items() if other != name]  # fmt: skip
+    return "{" + ",".join(draw(st.permutations(members))) + "}"
+
+
+@st.composite
+def _too_deep(draw: st.DrawFn, depth: int) -> str:
+    # Enough arrays and objects around a scalar that the deepest one is at depth 33.
+    text = draw(_json_text(draw(_SCALAR)))
+    for _ in range(MAX_DEPTH + 1 - depth):
+        if draw(st.booleans()):
+            text = "[" + text + "]"
+        else:
+            text = "{" + draw(_string_text(draw(_STRING))) + ":" + text + "}"
+    return text
+
+
+_FORBIDDEN_THINGS: dict[str, Any] = {
+    "not a number": lambda depth: _NOT_A_NUMBER,
+    "out of range": lambda depth: _OUT_OF_RANGE,
+    "surrogate or noncharacter": _forbidden_string,
+    "duplicate name": _duplicate_name,
+    "too deep": _too_deep,
+}
 
 
 # A second way to the canonical form: the standard library's encoder
@@ -213,3 +311,16 @@ def test_the_canonical_form_reads_back_to_itself(value: JSONValue) -> None:
 def test_the_canonical_form_matches_the_standard_library_encoder(value: JSONValue) -> None:
     assume(_depth(value) <= MAX_DEPTH)
     assert canonicalize(value) == _stdlib_canonical(value)
+
+
+@given(st.data())
+def test_one_forbidden_thing_makes_the_reader_refuse_the_text(data: st.DataObject) -> None:
+    value = data.draw(_VALUE, label="value")
+    assume(_depth(value) < MAX_DEPTH)
+    thing = data.draw(st.sampled_from(sorted(_FORBIDDEN_THINGS)), label="thing")
+    where = data.draw(st.integers(1, _count(value)), label="where")
+    text = data.draw(_json_text(value, spot=[where, _FORBIDDEN_THINGS[thing]]), label="text")
+    with pytest.raises(IJSONError):
+        parse(text)
+    with pytest.raises(IJSONError):
+        parse(text.encode("utf-8", "surrogatepass"))
